@@ -406,6 +406,7 @@ func parseAddr(ctx context.Context, network, address string, opt option) ([]neti
 			return preferFamily(ips, opt.prefer), port, true, nil
 		}
 		preferResolver = resolver.ProxyServerHostResolver
+		ctx = resolver.WithInitiator(ctx, resolver.InitiatorProxy)
 	}
 
 	var ips []netip.Addr

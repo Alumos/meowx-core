@@ -80,7 +80,7 @@ func resolveProxyServerIP(ctx context.Context, host string, port uint16, prefer 
 	if ips := entryOverrideIPs(host, port, prefer); len(ips) > 0 {
 		return ips[0], nil
 	}
-	return resolveIPWithResolver(ctx, host, prefer, resolver.ProxyServerHostResolver)
+	return resolveIPWithResolver(resolver.WithInitiator(ctx, resolver.InitiatorProxy), host, prefer, resolver.ProxyServerHostResolver)
 }
 
 func resolveUDPAddr(ctx context.Context, network, address string, prefer C.DNSPrefer) (*net.UDPAddr, error) {
