@@ -50,6 +50,18 @@ type po0Result struct {
 	CurrentIP string     `json:"current_ip,omitempty"`
 	Entries   []po0Entry `json:"entries"`
 	Slot      *int       `json:"slot"`
+	// 这一发被 po0 限流了（HTTP 429）：没被受理，上一轮的结果仍是这台 po0 上的现状。只在本次运行里用，不落盘
+	RateLimited bool `json:"-"`
+}
+
+// 被限流（429）时沿用上一轮「已加白」结果的最长时间。po0 对同一个 token 的限频窗口略大于 10 分钟（用户实报：每 10 分钟
+// 报一次时「成一次、429 一次」），定时那一轮被 429 是常态而不是故障：上一轮成功还在这个时间内就不把结果盖成失败、
+// 日志也不记失败。超过了说明连续几轮都没被受理，照实记失败。
+const po0RateLimitedKeep = 30 * 60
+
+// 这一发是限流、而上一轮的成功结果还够新：回 true，调用方沿用 prev
+func po0KeepOnRateLimit(r *po0Result, prev po0Result, hasPrev bool, now int64) bool {
+	return r != nil && r.RateLimited && hasPrev && prev.Kind == po0KindSuccess && now-prev.At >= 0 && now-prev.At <= po0RateLimitedKeep
 }
 
 var po0ResultPath = "" // 空 = 与 GGY 结果同目录的 po0-results.json（MEOWX_GGY_RESULTS 改了目录时跟着走）
@@ -162,6 +174,9 @@ func judgePo0Response(status int, body []byte, slot *int) po0Result {
 			res.Kind = po0KindInvalidToken
 		}
 		return res
+	case http.StatusTooManyRequests:
+		res.Kind, res.Message, res.RateLimited = po0KindFailed, "HTTP 429（po0 限流，下一轮再报）", true
+		return res
 	default:
 		res.Kind, res.Message = po0KindFailed, fmt.Sprintf("HTTP %d", status)
 		return res
@@ -221,7 +236,8 @@ func po0PickResult(results []po0Result) (po0Result, bool) {
 	}
 	best := results[0]
 	for _, r := range results[1:] {
-		if po0ResultRank(r.Kind) < po0ResultRank(best.Kind) {
+		// 一样是失败时，被限流的那一发说明 po0 是通的、只是没受理：比连不上的那一发更能说明现状
+		if po0ResultRank(r.Kind) < po0ResultRank(best.Kind) || (r.Kind == best.Kind && r.RateLimited && !best.RateLimited) {
 			best = r
 		}
 	}

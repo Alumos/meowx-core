@@ -563,10 +563,21 @@ func panelReport() (any, error) {
 		now := time.Now().Unix()
 		for _, u := range urls {
 			out, r := reportTargetResult("po0", u, true)
+			key := po0ResultKey(u)
+			if prev, ok := saved[key]; po0KeepOnRateLimit(r, prev, ok, now) {
+				// 被限流、上一轮的「已加白」还够新：结果不动，日志记成沿用（不算失败）
+				minutes := (now - prev.At + 59) / 60
+				for _, o := range out {
+					o["ok"], o["kept"] = true, fmt.Sprintf("限流，沿用 %d 分钟前的结果", minutes)
+					delete(o, "error")
+				}
+				results = append(results, out...)
+				continue
+			}
 			results = append(results, out...)
 			if r != nil {
 				r.At = now
-				saved[po0ResultKey(u)] = *r
+				saved[key] = *r
 			}
 		}
 		savePo0Results(saved, urls)
@@ -676,6 +687,7 @@ func reportLogLines(results []map[string]any) []string {
 		kind, host string
 		ok         []string
 		errs       []string
+		kept       string // po0 被限流、沿用上一轮结果时的说明
 	}
 	var order []*target
 	byKey := map[string]*target{}
@@ -698,7 +710,9 @@ func reportLogLines(results []map[string]any) []string {
 		if f, _ := r["family"].(string); f == "tcp6" {
 			family = "IPv6"
 		}
-		if ok, _ := r["ok"].(bool); ok {
+		if kept, _ := r["kept"].(string); kept != "" {
+			t.kept = kept
+		} else if ok, _ := r["ok"].(bool); ok {
 			t.ok = append(t.ok, family)
 		} else {
 			e, _ := r["error"].(string)
@@ -716,6 +730,8 @@ func reportLogLines(results []map[string]any) []string {
 		}
 		if len(t.ok) > 0 {
 			lines = append(lines, name+"：成功（"+strings.Join(t.ok, "、")+"）")
+		} else if t.kept != "" {
+			lines = append(lines, name+"："+t.kept)
 		} else {
 			lines = append(lines, name+"：失败（"+strings.Join(t.errs, "；")+"）")
 		}

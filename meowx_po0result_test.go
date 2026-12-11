@@ -323,6 +323,127 @@ func TestPo0ReportAndStatus(t *testing.T) {
 	}
 }
 
+// po0 限流（429）：上一轮「已加白」还够新就沿用（结果不动、日志不记失败），太久了或从没成功过才照实记失败。
+// 用户实报：po0 对同一个 token 的限频窗口略大于 10 分钟，每 10 分钟报一次时「成一次、429 一次」，界面隔一轮红一次
+func TestPo0RateLimitedKeepsRecentSuccess(t *testing.T) {
+	dir := t.TempDir()
+	savedState, savedResult, savedGGY, savedLog := po0StatePath, po0ResultPath, ggyResultPath, ggyAppLogPath
+	defer func() {
+		po0StatePath, po0ResultPath, ggyResultPath, ggyAppLogPath = savedState, savedResult, savedGGY, savedLog
+	}()
+	po0StatePath = filepath.Join(dir, "po0.json")
+	po0ResultPath = ""
+	ggyResultPath = filepath.Join(dir, "run", "ggy.json")
+	ggyAppLogPath = filepath.Join(dir, "app.log")
+	t.Setenv("MEOWX_GGY_STATE", filepath.Join(dir, "ggy.json"))
+	savedPanel := panelStatePath
+	defer func() { panelStatePath = savedPanel }()
+	panelStatePath = filepath.Join(dir, "panel.json")
+
+	limited := false
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if limited {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"enabled":true,"whitelist":["127.0.0.0/24"],"limit":5,"currentIp":"127.0.0.1"}`))
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "https://")
+	if _, err := po0Main([]string{"enable"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := po0Main([]string{"add", addr, po0TestToken}); err != nil {
+		t.Fatal(err)
+	}
+	only := func() po0Result {
+		t.Helper()
+		m := loadPo0Results()
+		if len(m) != 1 {
+			t.Fatalf("results = %v", m)
+		}
+		for _, r := range m {
+			return r
+		}
+		return po0Result{}
+	}
+	logText := func() string {
+		data, _ := os.ReadFile(ggyAppLogPath)
+		return string(data)
+	}
+	report := func() map[string]any {
+		t.Helper()
+		out, err := panelReport()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(map[string]any)
+	}
+
+	// 第一轮成功
+	if out := report(); out["success"] != true || only().Kind != po0KindSuccess {
+		t.Fatalf("第一轮：%v %v", out, only())
+	}
+	firstAt := only().At
+
+	// 第二轮被限流：结果原样留着（时间也不动），整轮算成功，日志写「沿用」不写失败
+	limited = true
+	out := report()
+	if r := only(); r.Kind != po0KindSuccess || r.At != firstAt || len(r.Entries) != 1 {
+		t.Fatalf("限流后结果被改了：%+v", r)
+	}
+	if out["success"] != true {
+		t.Fatalf("限流那一轮不该算失败：%v", out)
+	}
+	if text := logText(); !strings.Contains(text, "限流，沿用") || strings.Contains(text, "失败") {
+		t.Fatalf("日志：%s", text)
+	}
+	if hits != 2 {
+		t.Fatalf("限流不重试：hits = %d", hits)
+	}
+
+	// 上一次成功已经是 31 分钟前：连续几轮都没被受理，照实记失败
+	m := loadPo0Results()
+	for k, r := range m {
+		r.At -= po0RateLimitedKeep + 60
+		m[k] = r
+	}
+	savePo0Results(m, loadPo0StateOrFail(t).reportURLs())
+	out = report()
+	if r := only(); r.Kind != po0KindFailed || !strings.Contains(r.Message, "429") {
+		t.Fatalf("太久没成功还被限流：%+v", r)
+	}
+	if out["success"] == true {
+		t.Fatalf("应当算失败：%v", out)
+	}
+	if !strings.Contains(logText(), "失败（IPv4 HTTP 429") {
+		t.Fatalf("日志：%s", logText())
+	}
+
+	// 失败之后再被限流：没有成功的结果可沿用，仍是失败；恢复后回到成功
+	report()
+	if only().Kind != po0KindFailed {
+		t.Fatalf("没有可沿用的成功结果：%+v", only())
+	}
+	limited = false
+	report()
+	if only().Kind != po0KindSuccess {
+		t.Fatalf("恢复后：%+v", only())
+	}
+}
+
+func loadPo0StateOrFail(t *testing.T) *po0State {
+	t.Helper()
+	po, err := loadPo0State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return po
+}
+
 // 老的 po0.json 没有 note 照常读
 func TestPo0LegacyStateWithoutNote(t *testing.T) {
 	var po po0State
