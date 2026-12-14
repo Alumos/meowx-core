@@ -7,6 +7,8 @@ package main
 //	meowx-core panel status | profile | subscriptions | firewall | report | logout
 //	meowx-core panel po0 status | enable | disable | fetch | add <地址> <token> [备注] | note <序号> [备注] | remove <序号>
 //	                                                       （结果与备注见 meowx_po0result.go）
+//	meowx-core panel po0 panel-set <键> [address=…] [token=…] [slot=…] [enabled=1|0] | panel-reset <键>
+//	                                                       （主控下发的 po0 在本机修改，见 meowx_po0override.go）
 //	meowx-core panel ggy status | enable | disable | add <token 或分享链接> [备注] | note <序号> [备注] | remove <序号> | report（meowx_ggy.go）
 //	meowx-core panel akile status | enable | disable | setkey … | clearkey | nodes … | rules … | add … | remove … | report [--timer]
 //	                                                       （AkileCDN 白名单，meowx_akile.go）
@@ -222,7 +224,7 @@ func panelMain(args []string) int {
 		if errors.Is(err, os.ErrNotExist) {
 			err = nil
 		}
-		// 主控下发的 po0 列表跟着账号走、退出就清；开关与自己添加的是本机偏好，留着（同客户端）
+		// 主控下发的 po0 列表跟着账号走、退出就清；开关、自己添加的与对主控那几台的本机修改是本机偏好，留着（同客户端）
 		if po, e := loadPo0State(); e == nil && len(po.Panel) > 0 {
 			po.Panel, po.PanelFetchedAt = nil, 0
 			_ = po.save()
@@ -555,8 +557,9 @@ func panelReport() (any, error) {
 	}
 	po, _ := loadPo0State()
 	if po.Enabled {
-		if st != nil && time.Now().Unix()-po.PanelFetchedAt > 6*3600 {
-			_, _ = po0Fetch(st, po) // 列表 6 小时没刷新就顺带重取（管理员可能在主控加减了 po0）
+		if st != nil && (time.Now().Unix()-po.PanelFetchedAt > 6*3600 || po.panelLegacy()) {
+			// 列表 6 小时没刷新就顺带重取（管理员可能在主控加减了 po0）；老版本存的条目没有键、改不了，也重取一遍
+			_, _ = po0Fetch(st, po)
 		}
 		urls := po.reportURLs()
 		saved := loadPo0Results()
@@ -779,9 +782,16 @@ type po0Custom struct {
 	Note    string `json:"note,omitempty"` // 备注（只存本机，不进上报请求；老文件没有 = 没有备注）
 }
 
+// 主控下发的一台 po0（GET /user/po0-servers 的一条，原样存着：本机修改要拿主控原值作参照、恢复时也要它）。
+// 老版本只存 name / url（没有 key），见 po0State.panelLegacy
 type po0PanelServer struct {
-	Name string `json:"name,omitempty"`
-	URL  string `json:"url"`
+	Key      string `json:"key,omitempty"` // <主控主机名>#<server_id>，本机修改按它记（po0PanelKey）
+	ServerID int64  `json:"server_id,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Address  string `json:"address,omitempty"` // 管理员配的加白地址（可能没有；配了时 url 按它拼）
+	Token    string `json:"token,omitempty"`   // pgnfw_…，不含 @槽位
+	Slot     *int   `json:"slot,omitempty"`
+	URL      string `json:"url"`
 }
 
 type po0State struct {
@@ -789,7 +799,9 @@ type po0State struct {
 	Custom         []po0Custom      `json:"custom,omitempty"`
 	Panel          []po0PanelServer `json:"panel,omitempty"`
 	PanelFetchedAt int64            `json:"panel_fetched_at,omitempty"`
-	// 实际上报的地址（主控下发的在前、自己添加的在后，去重）：mixin 据此给每台 po0 加直连规则
+	// 对主控下发的那几台的本机修改（{键: 覆盖}，meowx_po0override.go）：退出登录、关掉总开关都不清
+	PanelOverrides map[string]po0Override `json:"panel_overrides,omitempty"`
+	// 实际上报的地址（主控下发的在前、自己添加的在后，去重；本机关掉的那几台不在里面）：mixin 据此给每台 po0 加直连规则
 	ReportURLs []string `json:"report_urls,omitempty"`
 }
 
@@ -817,7 +829,9 @@ func (po *po0State) reportURLs() []string {
 		return nil
 	}
 	for _, s := range po.Panel {
-		add(s.URL)
+		if u := po0EffectiveURL(s, po.override(s.Key)); u != "" {
+			add(u)
+		}
 	}
 	for _, c := range po.Custom {
 		if u := po0ReportURL(c.Address, c.Token); u != "" {
@@ -851,6 +865,7 @@ func po0Main(args []string) (any, error) {
 	if len(args) > 0 {
 		cmd = args[0]
 	}
+	reportNow := false
 	switch cmd {
 	case "status":
 	case "enable":
@@ -934,6 +949,26 @@ func po0Main(args []string) (any, error) {
 			return nil, errors.New("没有这一项")
 		}
 		po.Custom = append(po.Custom[:i], po.Custom[i+1:]...)
+	case "panel-set", "panel-reset":
+		// 改 / 恢复主控下发的一台（meowx_po0override.go）。有效上报地址变了且开着总开关：让外壳立刻报一次
+		if len(args) < 2 {
+			return nil, errors.New("用法：po0 panel-set <键> [address=…] [token=…] [slot=…] [enabled=1|0] | po0 panel-reset <键>")
+		}
+		s := po.panelServer(args[1])
+		if s == nil {
+			return nil, errors.New("主控下发的列表里没有这一台（列表可能刚更新过），刷新后再试")
+		}
+		before := po0EffectiveURL(*s, po.override(s.Key))
+		var o *po0Override
+		if cmd == "panel-set" {
+			var err error
+			if o, err = po0BuildOverride(*s, po.override(s.Key), args[2:]); err != nil {
+				return nil, err
+			}
+		}
+		po.setOverride(s.Key, o)
+		after := po0EffectiveURL(*s, po.override(s.Key))
+		reportNow = po.Enabled && after != "" && after != before
 	default:
 		return nil, fmt.Errorf("unknown po0 command %q", cmd)
 	}
@@ -958,16 +993,20 @@ func po0Main(args []string) (any, error) {
 		custom = append(custom, withResult(map[string]any{"address": c.Address, "token": maskPo0Token(c.Token), "note": c.Note},
 			po0ReportURL(c.Address, c.Token)))
 	}
+	// 主控登记的每台带有效值、主控原值与本机修改（po0PanelRow）；结果按有效上报地址取，本机关掉的那台没有结果
 	panel := make([]map[string]any, 0, len(po.Panel))
 	for _, s := range po.Panel {
-		host := ""
-		if u, err := url.Parse(s.URL); err == nil {
-			host = u.Host
-		}
-		panel = append(panel, withResult(map[string]any{"name": s.Name, "host": host}, s.URL))
+		o := po.override(s.Key)
+		row := withResult(po0PanelRow(s, o), po0EffectiveURL(s, o))
+		_, _, row["slot"] = po0EffectiveFields(s, o)
+		panel = append(panel, row)
 	}
-	return map[string]any{"success": true, "enabled": po.Enabled, "custom": custom, "panel": panel,
-		"report_count": len(po.reportURLs()), "fetched_at": po.PanelFetchedAt}, nil
+	out := map[string]any{"success": true, "enabled": po.Enabled, "custom": custom, "panel": panel,
+		"report_count": len(po.reportURLs()), "fetched_at": po.PanelFetchedAt}
+	if cmd == "panel-set" || cmd == "panel-reset" {
+		out["report_now"] = reportNow
+	}
+	return out, nil
 }
 
 // GET /user/po0-servers：该用户可访问节点所在的那几台 po0（url 已按主控的「加白地址」拼好）
@@ -980,17 +1019,7 @@ func po0Fetch(st *panelState, po *po0State) (bool, error) {
 		return false, panelServerError(obj, "取 po0 服务器列表失败")
 	}
 	servers, _ := obj["servers"].([]any)
-	list := make([]po0PanelServer, 0, len(servers))
-	for _, it := range servers {
-		m, _ := it.(map[string]any)
-		u, _ := m["url"].(string)
-		if _, err := url.Parse(u); u == "" || err != nil {
-			continue
-		}
-		name, _ := m["name"].(string)
-		list = append(list, po0PanelServer{Name: name, URL: u})
-	}
-	po.Panel = list
+	po.Panel = po0ParsePanelServers(servers, po0PanelHost(st.Base))
 	po.PanelFetchedAt = time.Now().Unix()
 	return true, po.save()
 }
