@@ -15,6 +15,21 @@ import (
 func init() {
 	entryoverride.SetServerSource(proxyServers)
 	entryoverride.SetTrackerCloser(closeTrackers)
+	entryoverride.SetPinReleaseHandler(func(r entryoverride.PinRelease) {
+		following := r.Following
+		if following == nil {
+			following = []string{}
+		}
+		ips := r.FollowIPs
+		if ips == nil {
+			ips = []string{}
+		}
+		emitNotice(NoticeEvent{Kind: "entry_pin_released", Base: r.Source, ChainID: r.ChainID, IP: r.IP, Name: r.Name,
+			Group: r.Group, Cause: r.Cause, Following: following, IPs: ips, At: r.At.UnixMilli()})
+		// 单独运行的外壳（OpenWrt / 飞牛）没有桥接：经 PUT /meowx/realtime 配的 hook 交出去
+		subs.deliverPinReleased(PinReleasedPayload{Panel: r.Source, ChainID: r.ChainID, IP: r.IP, Name: r.Name, Group: r.Group,
+			Reason: r.Cause, Following: following, IPs: ips, At: r.At.UnixMilli()})
+	})
 	netreset.Register(Kick)
 }
 
